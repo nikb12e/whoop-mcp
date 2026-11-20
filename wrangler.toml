@@ -1,0 +1,14 @@
+name = "whoop-mcp"
+main = "src/index.js"
+compatibility_date = "2025-02-01"
+
+# Create the namespace with: npx wrangler kv namespace create WHOOP_KV
+# then paste the returned id below.
+[[kv_namespaces]]
+binding = "WHOOP_KV"
+id = "<your-kv-namespace-id>"
+
+# Secrets are never stored in this file. Set them with:
+#   npx wrangler secret put WHOOP_CLIENT_ID
+#   npx wrangler secret put WHOOP_CLIENT_SECRET
+#   npx wrangler secret put MCP_PATH_TOKEN     (recommended, protects the MCP endpoint)

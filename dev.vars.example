@@ -1,0 +1,3 @@
+WHOOP_CLIENT_ID=your-whoop-client-id
+WHOOP_CLIENT_SECRET=your-whoop-client-secret
+MCP_PATH_TOKEN=pick-a-long-random-string
