@@ -4,23 +4,29 @@
  * Bindings / secrets:
  *   WHOOP_CLIENT_ID, WHOOP_CLIENT_SECRET   WHOOP developer app
  *   WHOOP_KV                               KV namespace for OAuth tokens (+ short lived OAuth state, profile cache)
- *   MCP_PATH_TOKEN  (optional)             if set, the MCP endpoint is ONLY https://<worker>/mcp/<MCP_PATH_TOKEN>
- *   MCP_API_KEY     (optional)             if set, /mcp also accepts ?key=<MCP_API_KEY> or "Authorization: Bearer <MCP_API_KEY>"
- *   If neither is set, /mcp stays open (old behaviour). Setting one of them is strongly recommended.
+ *   MCP_PATH_TOKEN  (recommended)          the MCP endpoint is https://<worker>/mcp/<MCP_PATH_TOKEN>
+ *   MCP_API_KEY     (alternative)          /mcp accepts "Authorization: Bearer <MCP_API_KEY>" or ?key=<MCP_API_KEY>
+ *   ADMIN_TOKEN     (optional)             key for /setup and /auth; falls back to MCP_PATH_TOKEN, then MCP_API_KEY
  *
- * v2.0.0 performance changes:
+ * Security model (v2.1.0):
+ *   - fail closed: without MCP_PATH_TOKEN or MCP_API_KEY the MCP endpoint refuses every request
+ *   - /setup and /auth need the admin key, so nobody else can connect their own WHOOP account
+ *     and overwrite your stored tokens
+ *   - /callback only accepts a single use OAuth state created by an authorised /auth request (KV required)
+ *   - the public root page shows no configuration details
+ *   - HTML pages are no-store, cannot be framed and never send a Referer (the admin key is in the URL)
+ *
+ * Performance (v2.0.0):
  *   - access token kept in memory per isolate; KV is read once instead of on every WHOOP call
- *   - token refresh is single flight: parallel calls (summary = 6 calls) share one refresh,
- *     which also prevents rotating refresh tokens from invalidating each other
- *   - profile and body measurements cached for 6 h (they practically never change)
- *   - compact JSON output, trimmed records in the summary, hard timeouts on every request
- *   - OAuth state is now verified, refresh token is never printed in HTML
+ *   - token refresh is single flight, so parallel calls never invalidate each other's rotating refresh token
+ *   - profile and body measurements cached for 6 h
+ *   - compact JSON output, hard timeouts and retries on every WHOOP request
  */
 
 const WHOOP_AUTH_URL = "https://api.prod.whoop.com/oauth/oauth2/auth";
 const WHOOP_TOKEN_URL = "https://api.prod.whoop.com/oauth/oauth2/token";
 const WHOOP_API_BASE = "https://api.prod.whoop.com/developer/v2";
-const SERVER_VERSION = "2.0.0";
+const SERVER_VERSION = "2.1.0";
 const SCOPES = ["offline", "read:recovery", "read:cycles", "read:workout", "read:sleep", "read:profile", "read:body_measurement"].join(" ");
 const PROFILE_TTL_MS = 6 * 60 * 60 * 1000;
 
@@ -31,45 +37,67 @@ const CORS_HEADERS = {
   "Access-Control-Expose-Headers": "Mcp-Session-Id",
 };
 
+const HTML_HEADERS = {
+  "Content-Type": "text/html; charset=utf-8",
+  "Cache-Control": "no-store",
+  "Referrer-Policy": "no-referrer",
+  "X-Frame-Options": "DENY",
+  "X-Content-Type-Options": "nosniff",
+  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+};
+
+/* Every tool only reads WHOOP data: read only, not destructive, idempotent, talks to an external API. */
+const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
+
 const pageProps = (defLimit) => ({
-  limit: { type: "number", description: `Število zapisov (1–25, privzeto ${defLimit}).` },
-  start: { type: "string", description: "Začetni čas v ISO 8601 formatu (npr. 2026-10-01T00:00:00Z)." },
-  end: { type: "string", description: "Končni čas v ISO 8601 formatu (npr. 2026-10-26T23:59:59Z)." },
-  nextToken: { type: "string", description: "Žeton za naslednjo stran rezultatov (paginacija)." },
+  limit: { type: "number", description: `Number of records (1 to 25, default ${defLimit}).` },
+  start: { type: "string", description: "Start time in ISO 8601 (e.g. 2026-10-01T00:00:00Z)." },
+  end: { type: "string", description: "End time in ISO 8601 (e.g. 2026-10-26T23:59:59Z)." },
+  nextToken: { type: "string", description: "Token for the next page of results (pagination)." },
 });
 
-const MCP_TOOLS = [
+export const MCP_TOOLS = [
   {
     name: "get_whoop_summary",
-    description:
-      "Pridobi celoten pregled zadnjih Whoop podatkov (profil, zadnja regeneracija/Recovery, zadnje spanje/Sleep, zadnji cikel/Strain in zadnji treningi/Workouts).",
-    inputSchema: { type: "object", properties: { days: { type: "number", description: "Število preteklih dni za vključitev (privzeto 3, največ 14)." } } },
+    title: "WHOOP summary",
+    description: "Overview of the latest WHOOP data: profile, recent recovery, sleep, daily cycles (strain) and workouts.",
+    inputSchema: { type: "object", properties: { days: { type: "number", description: "Number of past days to include (default 3, max 14)." } } },
+    annotations: { title: "WHOOP summary", ...READ_ONLY },
   },
   {
     name: "get_profile",
-    description: "Pridobi osnovni uporabniški profil Whoop (ime, priimek, e-pošta, user_id) in telesne meritve (višina, teža, max srčni utrip).",
+    title: "WHOOP profile",
+    description: "Basic WHOOP user profile (first name, last name, email, user_id) and body measurements (height, weight, max heart rate).",
     inputSchema: { type: "object", properties: {} },
+    annotations: { title: "WHOOP profile", ...READ_ONLY },
   },
   {
     name: "get_recoveries",
-    description: "Pridobi podatke o regeneraciji (Recovery score, HRV rmssd, srčni utrip v mirovanju RHR, SpO2, temperatura kože) za izbrano obdobje.",
+    title: "Recoveries",
+    description: "Recovery data for a period: recovery score, HRV (rMSSD), resting heart rate, SpO2, skin temperature.",
     inputSchema: { type: "object", properties: pageProps(7) },
+    annotations: { title: "Recoveries", ...READ_ONLY },
   },
   {
     name: "get_sleeps",
-    description: "Pridobi podatke o spanju (učinkovitost spanja, faze spanja: lahki/globoki SWS/REM, motnje, dihalna frekvenca, potrebe po spanju).",
+    title: "Sleeps",
+    description: "Sleep data: sleep performance and efficiency, stages (light, deep SWS, REM), disturbances, respiratory rate, sleep need.",
     inputSchema: { type: "object", properties: pageProps(7) },
+    annotations: { title: "Sleeps", ...READ_ONLY },
   },
   {
     name: "get_workouts",
-    description:
-      "Pridobi podatke o športnih aktivnostih / treningih (vrsta športa, Strain, povprečni in max srčni utrip, porabljene kalorije/kilojouli, cone srčnega utripa).",
+    title: "Workouts",
+    description: "Workouts and activities: sport, strain, average and max heart rate, kilojoules, heart rate zones.",
     inputSchema: { type: "object", properties: pageProps(10) },
+    annotations: { title: "Workouts", ...READ_ONLY },
   },
   {
     name: "get_cycles",
-    description: "Pridobi fiziološke dnevne cikle (dnevni Strain, kilojouli, povprečni in max srčni utrip čez dan).",
+    title: "Daily cycles",
+    description: "Physiological daily cycles: day strain, kilojoules, average and max heart rate over the day.",
     inputSchema: { type: "object", properties: pageProps(7) },
+    annotations: { title: "Daily cycles", ...READ_ONLY },
   },
 ];
 
@@ -81,6 +109,17 @@ const jsonResponse = (body, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...CORS_HEADERS, "Content-Type": "application/json", "Cache-Control": "no-store" } });
 
 const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+const STYLE = `body{font-family:system-ui,-apple-system,sans-serif;max-width:720px;margin:40px auto;padding:0 20px;color:#0f172a;line-height:1.6}
+.card{border:1px solid #e2e8f0;border-radius:14px;padding:20px;margin-bottom:20px}.btn{display:inline-block;background:#2563eb;color:#fff;padding:10px 18px;border-radius:10px;text-decoration:none;font-weight:600}code{background:#f1f5f9;padding:2px 6px;border-radius:4px;word-break:break-all}`;
+
+const htmlPage = (title, body, status = 200) =>
+  new Response(`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex"><title>${escapeHtml(title)}</title><style>${STYLE}</style></head><body>${body}</body></html>`, {
+    status,
+    headers: HTML_HEADERS,
+  });
+
+const textResponse = (text, status) => new Response(text, { status, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
 
 /* ───────────────────────── Tokens (memory + KV, single flight refresh) ───────────────────────── */
 
@@ -131,7 +170,7 @@ async function doRefresh(env, refreshToken) {
         return doRefresh(env, latest.refresh_token);
       }
     }
-    throw new Error(`Napaka pri osveževanju Whoop žetona (${resp.status}): ${errText}`);
+    throw new Error(`Refreshing the WHOOP token failed (${resp.status}): ${errText}`);
   }
   const data = await resp.json();
   return saveTokens(env, { access_token: data.access_token, refresh_token: data.refresh_token || refreshToken, expires_in: data.expires_in });
@@ -148,7 +187,7 @@ function refreshAccessToken(env, refreshToken) {
 
 async function getValidAccessToken(env, force = false) {
   const tokens = await getStoredTokens(env);
-  if (!tokens) throw new Error("Whoop račun še ni povezan. Odpri URL tega Cloudflare Workerja (/auth) v brskalniku in se prijavi v Whoop.");
+  if (!tokens) throw new Error("No WHOOP account is connected yet. Open /setup?key=<your admin key> on this Worker and connect your WHOOP account.");
   if (!force && tokens.access_token && tokens.expires_at && Date.now() < tokens.expires_at) return tokens.access_token;
   if (tokens.refresh_token) return (await refreshAccessToken(env, tokens.refresh_token)).access_token;
   return tokens.access_token;
@@ -166,10 +205,10 @@ async function whoopFetch(env, path, params = {}) {
       await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
       continue;
     }
-    if (!resp.ok) throw new Error(`Whoop API napaka (${resp.status}) na ${path}: ${(await resp.text()).slice(0, 300)}`);
+    if (!resp.ok) throw new Error(`WHOOP API error (${resp.status}) on ${path}: ${(await resp.text()).slice(0, 300)}`);
     return resp.json();
   }
-  throw new Error(`Whoop API ni dosegljiv na ${path}.`);
+  throw new Error(`WHOOP API is not reachable on ${path}.`);
 }
 
 /* Profile + body measurements change almost never: cache in memory and KV. */
@@ -232,13 +271,13 @@ async function executeTool(env, name, args = {}) {
       };
     }
     default:
-      throw Object.assign(new Error(`Neznano MCP orodje: ${name}`), { rpcCode: -32602 });
+      throw Object.assign(new Error(`Unknown MCP tool: ${name}`), { rpcCode: -32602 });
   }
 }
 
 /* ───────────────────────── MCP JSON-RPC ───────────────────────── */
 
-async function handleJsonRpcMessage(env, msg) {
+export async function handleJsonRpcMessage(env, msg) {
   if (!msg || typeof msg !== "object") return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } };
   const { id, method, params } = msg;
   if (id === undefined || id === null) return null; // notification
@@ -254,7 +293,7 @@ async function handleJsonRpcMessage(env, msg) {
             capabilities: { tools: {} },
             serverInfo: { name: "whoop-mcp-cloudflare", version: SERVER_VERSION },
             instructions:
-              "Osebni WHOOP podatki (Recovery, HRV, spanje, Strain, treningi). Za hiter dnevni pregled uporabi get_whoop_summary, za daljša obdobja posamezna orodja s start/end in nextToken.",
+              "Personal WHOOP data (recovery, HRV, sleep, strain, workouts). Use get_whoop_summary for a quick daily overview, and the individual tools with start/end and nextToken for longer periods.",
           },
         };
       case "ping":
@@ -267,7 +306,7 @@ async function handleJsonRpcMessage(env, msg) {
           return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(data) }] } };
         } catch (err) {
           if (err.rpcCode) return { jsonrpc: "2.0", id, error: { code: err.rpcCode, message: err.message } };
-          return { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: `Napaka: ${err.message}` }] } };
+          return { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: `Error: ${err.message}` }] } };
         }
       }
       case "resources/list":
@@ -282,31 +321,43 @@ async function handleJsonRpcMessage(env, msg) {
   }
 }
 
-/* ───────────────────────── Auth for the MCP endpoint ───────────────────────── */
+/* ───────────────────────── Access control ───────────────────────── */
 
 function safeEqual(a, b) {
-  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  if (typeof a !== "string" || typeof b !== "string" || !a || a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
 }
 
-/** Returns true when this request may use the MCP endpoint. */
-function mcpAllowed(request, env, url) {
+const mcpConfigured = (env) => Boolean(env.MCP_PATH_TOKEN || env.MCP_API_KEY);
+const adminKey = (env) => env.ADMIN_TOKEN || env.MCP_PATH_TOKEN || env.MCP_API_KEY || "";
+
+/** True when this request may use the MCP endpoint. Fails closed when no token is configured. */
+export function mcpAllowed(request, env, url) {
   const parts = url.pathname.split("/").filter(Boolean);
-  if (env.MCP_PATH_TOKEN) {
-    if (parts.length === 2 && parts[0] === "mcp" && safeEqual(parts[1], env.MCP_PATH_TOKEN)) return true;
-  }
+  if (env.MCP_PATH_TOKEN && parts.length === 2 && parts[0] === "mcp" && safeEqual(parts[1], env.MCP_PATH_TOKEN)) return true;
   if (env.MCP_API_KEY && (url.pathname === "/mcp" || url.pathname === "/")) {
     const auth = request.headers.get("Authorization") || "";
     const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
     if (safeEqual(url.searchParams.get("key") || "", env.MCP_API_KEY) || safeEqual(bearer, env.MCP_API_KEY)) return true;
   }
-  if (!env.MCP_PATH_TOKEN && !env.MCP_API_KEY) return url.pathname === "/mcp" || url.pathname === "/";
   return false;
 }
 
+/** True when the request carries the admin key (?key=... or Authorization: Bearer ...). */
+export function adminAllowed(request, env, url) {
+  const key = adminKey(env);
+  if (!key) return false;
+  const auth = request.headers.get("Authorization") || "";
+  const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  return safeEqual(url.searchParams.get("key") || "", key) || safeEqual(bearer, key);
+}
+
 const isMcpPath = (p) => p === "/mcp" || p === "/" || /^\/mcp\/[^/]+$/.test(p);
+
+const NOT_CONFIGURED =
+  "This server is not configured yet. Set MCP_PATH_TOKEN (or MCP_API_KEY) as a Worker secret: npx wrangler secret put MCP_PATH_TOKEN";
 
 /* ───────────────────────── Worker ───────────────────────── */
 
@@ -316,30 +367,33 @@ export default {
     const url = new URL(request.url);
     const origin = url.origin;
 
+    /* Start of the WHOOP OAuth flow: only the owner (admin key) may connect an account. */
     if (url.pathname === "/auth") {
-      if (!env.WHOOP_CLIENT_ID) return new Response("Manjka WHOOP_CLIENT_ID v Cloudflare Worker spremenljivkah (Settings -> Variables and Secrets).", { status: 500 });
-      const state = crypto.randomUUID().replace(/-/g, "");
-      if (env.WHOOP_KV) await env.WHOOP_KV.put(`oauth_state:${state}`, "1", { expirationTtl: 600 });
+      if (!adminKey(env)) return textResponse(NOT_CONFIGURED, 503);
+      if (!adminAllowed(request, env, url)) return textResponse("Unauthorized. Open /setup?key=<your admin key>.", 401);
+      if (!env.WHOOP_CLIENT_ID || !env.WHOOP_CLIENT_SECRET) return textResponse("WHOOP_CLIENT_ID or WHOOP_CLIENT_SECRET is missing (Worker settings, Variables and Secrets).", 500);
+      if (!env.WHOOP_KV) return textResponse("The WHOOP_KV namespace is not bound. It is required to store tokens and to verify the OAuth state.", 500);
+      const state = crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID().replace(/-/g, "");
+      await env.WHOOP_KV.put(`oauth_state:${state}`, "1", { expirationTtl: 600 });
       const authUrl = new URL(WHOOP_AUTH_URL);
       authUrl.searchParams.set("client_id", env.WHOOP_CLIENT_ID);
       authUrl.searchParams.set("redirect_uri", `${origin}/callback`);
       authUrl.searchParams.set("response_type", "code");
       authUrl.searchParams.set("scope", SCOPES);
       authUrl.searchParams.set("state", state);
-      return Response.redirect(authUrl.toString(), 302);
+      return new Response(null, { status: 302, headers: { Location: authUrl.toString(), "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
     }
 
+    /* OAuth callback: accepts only a single use state that an authorised /auth request created. */
     if (url.pathname === "/callback") {
       const code = url.searchParams.get("code");
       const error = url.searchParams.get("error");
       const state = url.searchParams.get("state") || "";
-      if (error) return new Response(`Whoop OAuth napaka: ${escapeHtml(error)}`, { status: 400 });
-      if (!code) return new Response("Manjka parameter 'code'.", { status: 400 });
-      if (env.WHOOP_KV) {
-        const ok = state && (await env.WHOOP_KV.get(`oauth_state:${state}`));
-        if (!ok) return new Response("Neveljaven ali potekel OAuth state. Začni znova na /auth.", { status: 400 });
-        await env.WHOOP_KV.delete(`oauth_state:${state}`);
-      }
+      if (error) return htmlPage("WHOOP OAuth error", `<h1>WHOOP OAuth error</h1><p>${escapeHtml(error)}</p>`, 400);
+      if (!env.WHOOP_KV) return textResponse("The WHOOP_KV namespace is not bound.", 500);
+      if (!state || !(await env.WHOOP_KV.get(`oauth_state:${state}`))) return textResponse("Invalid or expired OAuth state. Start again from /setup.", 400);
+      await env.WHOOP_KV.delete(`oauth_state:${state}`);
+      if (!code) return textResponse("Missing 'code' parameter.", 400);
       const body = new URLSearchParams({
         grant_type: "authorization_code",
         code,
@@ -348,21 +402,18 @@ export default {
         redirect_uri: `${origin}/callback`,
       });
       const resp = await fetchT(WHOOP_TOKEN_URL, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: body.toString() });
-      if (!resp.ok) return new Response(`Napaka pri menjavi kode za žeton (${resp.status}): ${escapeHtml((await resp.text()).slice(0, 300))}`, { status: 500 });
+      if (!resp.ok) return htmlPage("WHOOP MCP", `<h1>Token exchange failed (${resp.status})</h1><p>${escapeHtml((await resp.text()).slice(0, 300))}</p>`, 500);
       await saveTokens(env, await resp.json());
       memProfile = null;
-      const kvNote = env.WHOOP_KV
-        ? `<p style="color:#16a34a;font-weight:600;">✅ Žetoni so varno shranjeni v Cloudflare KV (<code>WHOOP_KV</code>) in se samodejno osvežujejo.</p>`
-        : `<p style="color:#d97706;font-weight:600;">⚠️ <code>WHOOP_KV</code> ni povezan, zato se žetoni ne bodo ohranili. Poveži KV namespace z imenom <code>WHOOP_KV</code>.</p>`;
-      return new Response(
-        `<!DOCTYPE html><html lang="sl"><head><meta charset="utf-8"><title>Whoop MCP povezan</title></head>
-<body style="font-family:system-ui,sans-serif;max-width:680px;margin:40px auto;padding:20px;line-height:1.6;">
-<h1>🎉 Whoop račun je uspešno povezan!</h1>${kvNote}<p><a href="/">← Nazaj</a></p></body></html>`,
-        { headers: { "Content-Type": "text/html; charset=utf-8" } }
+      return htmlPage(
+        "WHOOP MCP connected",
+        `<h1>WHOOP account connected</h1><p>Tokens are stored in Cloudflare KV (<code>WHOOP_KV</code>) and refresh automatically. You can close this page.</p>`
       );
     }
 
+    /* MCP endpoint */
     if (request.method === "POST" && isMcpPath(url.pathname)) {
+      if (!mcpConfigured(env)) return jsonResponse({ error: NOT_CONFIGURED }, 503);
       if (!mcpAllowed(request, env, url)) return jsonResponse({ error: "Unauthorized" }, 401);
       let payload;
       try {
@@ -378,25 +429,29 @@ export default {
       return response ? jsonResponse(response) : new Response(null, { status: 202, headers: CORS_HEADERS });
     }
 
-    if (request.method === "GET" && url.pathname === "/") {
+    /* Owner only setup and status page */
+    if (request.method === "GET" && url.pathname === "/setup") {
+      if (!adminKey(env)) return textResponse(NOT_CONFIGURED, 503);
+      if (!adminAllowed(request, env, url)) return textResponse("Unauthorized. Add ?key=<your admin key>.", 401);
       const tokens = await getStoredTokens(env).catch(() => null);
       const hasClient = Boolean(env.WHOOP_CLIENT_ID && env.WHOOP_CLIENT_SECRET);
-      const hasKv = Boolean(env.WHOOP_KV);
       const isConnected = Boolean(tokens && (tokens.access_token || tokens.refresh_token));
-      const locked = Boolean(env.MCP_PATH_TOKEN || env.MCP_API_KEY);
-      return new Response(
-        `<!DOCTYPE html><html lang="sl"><head><meta charset="utf-8"><title>Whoop MCP</title>
-<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:720px;margin:40px auto;padding:0 20px;color:#0f172a;line-height:1.6}
-.card{border:1px solid #e2e8f0;border-radius:14px;padding:20px;margin-bottom:20px}.btn{display:inline-block;background:#2563eb;color:#fff;padding:10px 18px;border-radius:10px;text-decoration:none;font-weight:600}code{background:#f1f5f9;padding:2px 6px;border-radius:4px}</style></head>
-<body><h1>Whoop MCP</h1><div class="card"><h3>Stanje</h3><ul>
-<li><strong>WHOOP_CLIENT_ID in SECRET:</strong> ${hasClient ? "✅" : "❌ manjka"}</li>
-<li><strong>WHOOP_KV:</strong> ${hasKv ? "✅" : "⚠️ ni povezan"}</li>
-<li><strong>Whoop OAuth:</strong> ${isConnected ? "✅ povezano" : "❌ še ni povezano"}</li>
-<li><strong>Zaščita MCP endpointa:</strong> ${locked ? "✅ vklopljena" : "⚠️ izklopljena (endpoint je javen)"}</li></ul>
-<p>Redirect URI v Whoop Developer Dashboard: <code>${escapeHtml(origin)}/callback</code></p>
-<p><a class="btn" href="/auth">Poveži Whoop račun</a></p></div></body></html>`,
-        { headers: { "Content-Type": "text/html; charset=utf-8" } }
+      const authHref = `/auth?key=${encodeURIComponent(url.searchParams.get("key") || "")}`;
+      return htmlPage(
+        "WHOOP MCP setup",
+        `<h1>WHOOP MCP</h1><div class="card"><h3>Status</h3><ul>
+<li><strong>WHOOP client ID and secret:</strong> ${hasClient ? "✅" : "❌ missing"}</li>
+<li><strong>WHOOP_KV:</strong> ${env.WHOOP_KV ? "✅" : "❌ not bound"}</li>
+<li><strong>WHOOP account:</strong> ${isConnected ? "✅ connected" : "❌ not connected"}</li>
+<li><strong>MCP endpoint protection:</strong> ${mcpConfigured(env) ? "✅ on" : "❌ off (endpoint refuses all requests)"}</li></ul>
+<p>Redirect URI for the WHOOP Developer Dashboard: <code>${escapeHtml(origin)}/callback</code></p>
+<p><a class="btn" href="${escapeHtml(authHref)}">${isConnected ? "Reconnect" : "Connect"} WHOOP account</a></p></div>`
       );
+    }
+
+    /* Public root: reveals nothing about the configuration */
+    if (request.method === "GET" && url.pathname === "/") {
+      return htmlPage("WHOOP MCP", `<h1>WHOOP MCP</h1><p>This is a private MCP server. The owner manages it at <code>/setup</code>.</p>`);
     }
 
     return new Response("Not Found", { status: 404, headers: CORS_HEADERS });

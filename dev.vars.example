@@ -1,3 +1,6 @@
 WHOOP_CLIENT_ID=your-whoop-client-id
 WHOOP_CLIENT_SECRET=your-whoop-client-secret
+# long random string, e.g. openssl rand -hex 32
 MCP_PATH_TOKEN=pick-a-long-random-string
+# optional, separate key for /setup and /auth
+# ADMIN_TOKEN=another-long-random-string

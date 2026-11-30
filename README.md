@@ -2,7 +2,7 @@
 
 A [Model Context Protocol](https://modelcontextprotocol.io) server that gives AI assistants (Claude, ChatGPT and other MCP clients) read access to your own WHOOP data: recovery, HRV, sleep, strain and workouts.
 
-Single file, zero dependencies, runs on Cloudflare Workers. Tool descriptions are in Slovenian.
+Single file, zero dependencies, runs on Cloudflare Workers. All tools are read only and carry MCP tool annotations.
 
 ## Tools
 
@@ -21,9 +21,16 @@ All list tools accept `limit` (1 to 25), `start`, `end` (ISO 8601) and `nextToke
 
 * WHOOP OAuth 2.0 with `offline` scope; tokens live in a Cloudflare KV namespace and refresh automatically
 * Access token cached in memory per isolate, refresh is single flight so parallel calls never invalidate each other's rotating refresh token
-* OAuth `state` is verified, the refresh token is never shown in HTML
-* Optional endpoint protection with a secret path (`/mcp/<MCP_PATH_TOKEN>`) or an API key
+* OAuth `state` is random, single use and verified, the refresh token is never shown in HTML
 * Hard timeouts and retries on every WHOOP request
+
+## Security
+
+* **Fails closed.** Without `MCP_PATH_TOKEN` or `MCP_API_KEY` the MCP endpoint refuses every request.
+* **Only you can connect an account.** `/setup` and `/auth` need your admin key (`ADMIN_TOKEN`, or `MCP_PATH_TOKEN` when that is not set), so nobody who finds your Worker URL can link their own WHOOP account and overwrite your tokens.
+* **No public status.** The root page shows nothing about your configuration.
+* HTML pages are `no-store`, cannot be framed and never send a `Referer`.
+* No secrets in the repository: client ID, client secret and tokens live only in Worker secrets and KV.
 
 ## Setup
 
@@ -42,12 +49,20 @@ All list tools accept `limit` (1 to 25), `start`, `end` (ISO 8601) and `nextToke
    ```
 4. Deploy: `npm run deploy`
 5. In the WHOOP dashboard set the redirect URI to `https://<your-worker>.workers.dev/callback`.
-6. Open `https://<your-worker>.workers.dev/` and click **Poveži Whoop račun** to connect your account.
+6. Open `https://<your-worker>.workers.dev/setup?key=<MCP_PATH_TOKEN>` and click **Connect WHOOP account**.
 7. Add the MCP endpoint to your client: `https://<your-worker>.workers.dev/mcp/<MCP_PATH_TOKEN>`
 
-For local development copy `dev.vars.example` to `.dev.vars` and run `npm run dev`.
+Use a long random value for `MCP_PATH_TOKEN`, for example `openssl rand -hex 32`. Treat the full endpoint URL like a password.
 
-> Without `MCP_PATH_TOKEN` or `MCP_API_KEY` the endpoint is public and anyone with the URL can read your health data. Always set one of them.
+Optional: set `ADMIN_TOKEN` if you want a separate key for `/setup` and `/auth`.
+
+## Development
+
+```bash
+cp dev.vars.example .dev.vars   # fill in your values
+npm run dev
+npm test                        # Node 20+, no dependencies
+```
 
 ## License
 

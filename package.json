@@ -1,13 +1,14 @@
 {
   "name": "whoop-mcp",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "MCP server for WHOOP data (recovery, HRV, sleep, strain, workouts) on Cloudflare Workers. Single file, zero dependencies.",
   "license": "MIT",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "test": "node --test test/*.test.mjs"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"
