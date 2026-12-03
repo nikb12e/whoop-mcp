@@ -1,5 +1,7 @@
 # WHOOP MCP
 
+[![M8ven Score](https://m8ven.ai/badge/mcp/nikb12e-whoop-mcp-fxtc8n?v=0f6f7492b1e3e9315337f0642fde158b)](https://m8ven.ai/mcp/nikb12e-whoop-mcp-fxtc8n?s=readme)
+
 A [Model Context Protocol](https://modelcontextprotocol.io) server that gives AI assistants (Claude, ChatGPT and other MCP clients) read access to your own WHOOP data: recovery, HRV, sleep, strain and workouts.
 
 Single file, zero dependencies, runs on Cloudflare Workers. All tools are read only and carry MCP tool annotations.
